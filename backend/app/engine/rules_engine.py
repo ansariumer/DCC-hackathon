@@ -12,7 +12,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 OccupationType = Literal["student", "farmer", "vendor", "worker", "senior"]
-LanguageType = Literal["en", "hi", "mr"]
+LanguageType = Literal["en", "en-IN", "hi", "hi-IN", "mr", "mr-IN"]
 
 INDICATIVE_DISCLAIMER = (
     "Indicative eligibility only — final approval rests with the respective "

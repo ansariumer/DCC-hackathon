@@ -242,6 +242,20 @@ def test_voice_turn_delay_and_eligibility_offline_and_mocked():
     assert "NPCI" in mocked_res.json()["reply_text"]
 
 
+    # 4. Frontend KisanVoiceDialer sends `{ message, language, session_id }`
+    with patch("app.routes.voice.call_freellmapi_chat", return_value=None):
+        msg_res = client.post(
+            "/api/voice/turn",
+            json={
+                "message": "Mujhe PM Kisan ka paisa nahi aaya",
+                "language": "hi-IN",
+                "session_id": "kisan-web-1",
+            },
+        )
+    assert msg_res.status_code == 200
+    assert msg_res.json()["detected_intent"] == "delay_check"
+
+
 def test_existing_eligibility_and_schemes_still_work():
     schemes_res = client.get("/api/schemes")
     assert schemes_res.status_code == 200
