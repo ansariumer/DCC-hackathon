@@ -1,9 +1,12 @@
+
 """FastAPI entrypoint for YojanaTrace backend."""
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.routes.eligibility import router as eligibility_router
+from app.routes.tracker import router as tracker_router
+from app.routes.voice import router as voice_router
 
 app = FastAPI(
     title="YojanaTrace API",
@@ -23,6 +26,8 @@ app.add_middleware(
 )
 
 app.include_router(eligibility_router)
+app.include_router(tracker_router)
+app.include_router(voice_router)
 
 
 @app.get("/health")
