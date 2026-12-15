@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
@@ -22,6 +23,11 @@ logger = logging.getLogger(__name__)
 # module is imported without going through app.main first.
 _ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
 load_dotenv(dotenv_path=_ENV_PATH)
+
+# Fast non-reasoning model pinned for voice replies. The gateway's "auto"
+# routing can pick slow reasoning models whose chain-of-thought (<think>
+# blocks, "We need to answer in Hindi..." preambles) leaks into TTS playback.
+_DEFAULT_FREELLMAPI_MODEL = "gemini-2.5-flash"
 
 StageType = Literal["submitted", "institute", "ddo", "pfms_npci", "failed"]
 LanguageType = Literal["en", "en-IN", "hi", "hi-IN", "mr", "mr-IN"]
@@ -584,12 +590,61 @@ def _freellmapi_settings() -> tuple[str, str, str, float]:
     """Read FreeLLMAPI connection settings from the environment."""
     base_url = os.getenv("FREELLMAPI_BASE_URL", "http://127.0.0.1:31415/v1").strip() or "http://127.0.0.1:31415/v1"
     api_key = os.getenv("FREELLMAPI_API_KEY", "not-needed").strip() or "not-needed"
-    model = os.getenv("FREELLMAPI_MODEL", "auto").strip() or "auto"
+    model = (os.getenv("FREELLMAPI_MODEL", _DEFAULT_FREELLMAPI_MODEL).strip()
+             or _DEFAULT_FREELLMAPI_MODEL)
+    if model.lower() == "auto":
+        # Never route voice replies through "auto": it may select a reasoning
+        # model whose chain-of-thought leaks into the spoken reply.
+        model = _DEFAULT_FREELLMAPI_MODEL
     try:
         timeout = float(os.getenv("FREELLMAPI_TIMEOUT", "20"))
     except ValueError:
         timeout = 20.0
     return base_url, api_key, model, timeout
+
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_THINK_UNCLOSED_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
+_COT_PREAMBLE_START_RE = re.compile(
+    r"^\s*(?:we\s+(?:need|should|must|can)\b|the\s+(?:user|caller)\s+(?:is|wants?|asks?|said)\b|"
+    r"let(?:'s| us)\s+(?:think|reason|analyse|analyze)\b|thinking\s*:|reasoning\s*:|"
+    r"internal reasoning\b)",
+    re.IGNORECASE,
+)
+
+
+def _strip_reasoning_leaks(content: str) -> str:
+    """Remove <think> blocks and chain-of-thought preambles from an LLM reply.
+
+    Reasoning models routed through the gateway can prepend internal monologue
+    ("We need to answer in Hindi...") or wrap it in <think> tags. Voice
+    playback must never speak that, so strip it defensively before returning.
+    """
+    text = content or ""
+    text = _THINK_BLOCK_RE.sub("", text)
+    text = _THINK_UNCLOSED_RE.sub("", text)
+    text = text.strip()
+
+    # Drop leading CoT sentences on the first line ("We need to answer in
+    # Hindi. <real answer>") so the actual reply survives.
+    while True:
+        sentence_end = text.find(". ")
+        if sentence_end == -1 or not _COT_PREAMBLE_START_RE.match(text):
+            break
+        text = text[sentence_end + 2:].lstrip()
+
+    # Drop any remaining leading preamble lines.
+    lines = text.splitlines()
+    changed = True
+    while changed and lines:
+        changed = False
+        while lines and not lines[0].strip():
+            lines.pop(0)
+            changed = True
+        if lines and _COT_PREAMBLE_START_RE.match(lines[0].strip()):
+            lines.pop(0)
+            changed = True
+    return "\n".join(lines).strip()
 
 
 def get_openai_client() -> OpenAI:
@@ -614,19 +669,32 @@ def call_freellmapi_chat(
     the gateway produced the reply (callers should set VoiceTurnResponse.ai_powered).
     """
     base_url, _api_key, model, timeout = _freellmapi_settings()
+    # Belt-and-braces: forbid reasoning output in every call. The delay
+    # diagnostician asks for strict JSON, so tailor the wording to its contract.
+    if "valid json" in system_prompt.lower():
+        guarded_system_prompt = (
+            f"{system_prompt} Output ONLY the final JSON object. "
+            "Never include internal reasoning, analysis, or step-by-step instructions."
+        )
+    else:
+        guarded_system_prompt = (
+            f"{system_prompt} Output ONLY the final spoken reply for the caller. "
+            "Never include internal reasoning, analysis, or step-by-step instructions."
+        )
     try:
         client = get_openai_client()
         response = client.chat.completions.create(
             model=model,
             messages=[
-                {"role": "system", "content": system_prompt},
+                {"role": "system", "content": guarded_system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
             temperature=0.2,
             max_tokens=max_tokens,
         )
         content = response.choices[0].message.content
-        if not content or not content.strip():
+        cleaned = _strip_reasoning_leaks(content) if content else ""
+        if not cleaned:
             logger.warning(
                 "FreeLLMAPI returned an empty reply (base_url=%s model=%s timeout=%ss)",
                 base_url,
@@ -634,7 +702,7 @@ def call_freellmapi_chat(
                 timeout,
             )
             return None
-        return content.strip()
+        return cleaned
     except Exception as exc:
         logger.warning(
             "FreeLLMAPI chat failed (base_url=%s model=%s timeout=%ss): %s: %s",
@@ -691,6 +759,7 @@ def diagnose_delay(request: DiagnoseRequest, *, allow_llm: bool = True) -> Diagn
         "You are YojanaTrace Root-Probe, an expert Indian government DBT/PFMS/NPCI/MahaDBT grievance analyst. "
         "Respond strictly with valid JSON containing keys: "
         '"root_cause" (string), "action_steps" (array of 3 concise strings), "grievance_letter" (formal escalation letter string). '
+        "Output ONLY the final JSON object. Never include internal reasoning, analysis, or step-by-step instructions. "
         "Do not invent scheme approval guarantees and do not include unmasked Aadhaar numbers."
     )
     user_prompt = (

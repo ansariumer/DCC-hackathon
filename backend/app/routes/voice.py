@@ -112,9 +112,26 @@ _STATE_NAMES: dict[str, str] = {
 }
 
 _GREETING_RE = re.compile(
-    r"^(?:hey+|hi+|hii+|hello+|yo|namaste|namaskar|नमस्ते|नमस्कार|"
+    # Repeated hellos ("hello hello") and Devanagari transliterations ("हेलो हेलो")
+    # are the classic mic-checks farmers do before asking their real question.
+    r"^(?:(?:hey+|hi+|hii+|hello+|yo|namaste|namaskar|नमस्ते|नमस्कार|हेलो|हाय|"
+    r"good\s+(?:morning|afternoon|evening)|kem\s+cho|kasa\s+kay|kasa\s+ahes)\s+){0,3}"
+    r"(?:hey+|hi+|hii+|hello+|yo|namaste|namaskar|नमस्ते|नमस्कार|हेलो|हाय|"
     r"good\s+(?:morning|afternoon|evening)|kem\s+cho|kasa\s+kay|kasa\s+ahes)"
     r"(?:\s+there)?[!.?\s]*$",
+    re.IGNORECASE,
+)
+
+# Mic checks: callers confirming the line is live before stating their question.
+# Trailing variants like "क्या आप सुन सकते हैं?" / "can you hear me?" are accepted
+# only as a suffix, and the utterance must be ONLY hellos + a mic-check phrase.
+_MIC_CHECK_RE = re.compile(
+    r"^(?:(?:hello+|हेलो|hi+|hey+|नमस्ते|नमस्कार)\s+){0,3}"
+    r"(?:(?:मेरी\s+|मेरा\s+|माझा\s+|माझी\s+)?आवाज\s+(?:आ\s+रही\s+है|आ\s+रहा\s+है|येतोय\s+का|येत\s+आहे\s+का)"
+    r"|(?:can\s+you\s+hear\s+me|do\s+you\s+hear\s+me|am\s+i\s+audible)"
+    r"|(?:माझा\s+आवाज\s+येतोय\s+का))"
+    r"(?:\s*(?:क्या\s+आप\s+सुन\s+सकते\s+हैं|सुन\s+सकते\s+हैं\s+क्या|can\s+you\s+hear\s+me)[?.!]?)?"
+    r"[!.?\s]*$",
     re.IGNORECASE,
 )
 
@@ -282,6 +299,9 @@ def _is_delay_request(lowered: str) -> bool:
             "ruka",
             "stuck",
             "delay",
+            "aala nahi",
+            "aaya nahi",
+            "nahi aala",
             "failed",
             "fail",
             "pending",
@@ -339,7 +359,7 @@ def _detect_intent(transcript: str, history: list[dict] | None = None) -> VoiceI
     lowered = transcript.lower().strip()
     history = history or []
 
-    if _GREETING_RE.match(lowered):
+    if _GREETING_RE.match(lowered) or _MIC_CHECK_RE.match(lowered):
         return "greeting"
     if _is_delay_request(lowered):
         return "delay_check"
@@ -405,6 +425,7 @@ def _maybe_polish_voice_reply(
         "You are Kisan Sahayak, a warm voice helpline assistant for Indian welfare schemes. "
         f"Reply only in {lang_name}. Use 2 or 3 short spoken sentences "
         "(no markdown, no bullet points, no emojis). "
+        "Output ONLY the final spoken reply for the caller. Never include internal reasoning, analysis, or step-by-step instructions. "
         "Strictly stick to the verified facts provided. "
         "Do not promise that an application will be approved."
     )
@@ -579,6 +600,7 @@ def _handle_eligibility_turn(
     session_history: list[dict[str, str]],
 ) -> dict:
     """Handle an eligibility intent with context-aware rules engine and optional LLM polish."""
+    base_lang, _bcp47, _lang_name = _normalize_language(lang)
     result: dict = {
         "reply_text": "",
         "detected_intent": "eligibility",
@@ -617,12 +639,12 @@ def _handle_eligibility_turn(
     names = ", ".join(s.name for s in top_schemes) if top_schemes else ""
 
     if top_schemes:
-        if lang == "hi":
+        if base_lang == "hi":
             deterministic_reply = (
                 f"आपकी जानकारी के अनुसार आप {len(eligibility_result.eligible)} योजनाओं के लिए संभावित रूप से पात्र हैं, "
                 f"जैसे {names}। अंतिम स्वीकृति संबंधित विभाग द्वारा की जाएगी।"
             )
-        elif lang == "mr":
+        elif base_lang == "mr":
             deterministic_reply = (
                 f"तुमच्या माहितीनुसार तुम्ही {len(eligibility_result.eligible)} योजनांसाठी प्राथमिकदृष्ट्या पात्र आहात, "
                 f"जसे की {names}. अंतिम मंजुरी संबंधित विभागाकडून दिली जाईल."
@@ -634,22 +656,17 @@ def _handle_eligibility_turn(
             )
 
         # Pass session_history to LLM polisher for context-aware replies
-        result["reply_text"] = _maybe_polish_voice_reply(
-            transcript=transcript,
-            deterministic_facts=deterministic_reply,
-            lang=lang,
-            session_history=session_history,
-        )
+        _apply_spoken_reply(result, transcript, deterministic_reply, lang, session_history)
         result["suggested_action"] = f"Review {len(eligibility_result.eligible)} eligible scheme(s) and {len(eligibility_result.deduplicated_documents)} required documents"
         result["matched_schemes"] = [s.name for s in top_schemes]
         result["next_step"] = "Gather required documents and submit via the Eligibility Wizard"
     else:
-        if lang == "hi":
+        if base_lang == "hi":
             deterministic_reply = (
                 "दी गई जानकारी के आधार पर अभी कोई सीधी पात्र योजना नहीं मिली। "
                 "कृपया अपनी आय, श्रेणी या राज्य की जानकारी दोबारा जांचें।"
             )
-        elif lang == "mr":
+        elif base_lang == "mr":
             deterministic_reply = (
                 "दिलेल्या माहितीनुसार सध्या थेट पात्र योजना आढळली नाही. "
                 "कृपया उत्पन्न, प्रवर्ग किंवा राज्याची माहिती पुन्हा तपासा."
@@ -661,15 +678,9 @@ def _handle_eligibility_turn(
             )
 
         # Pass session_history to LLM polisher for context-aware replies
-        result["reply_text"] = _maybe_polish_voice_reply(
-            transcript=transcript,
-            deterministic_facts=deterministic_reply,
-            lang=lang,
-            session_history=session_history,
-        )
+        _apply_spoken_reply(result, transcript, deterministic_reply, lang, session_history)
         result["suggested_action"] = "Check near-miss schemes in the Eligibility Wizard"
 
-    result["ai_powered"] = False  # Deterministic by default; LLM only polishes
     return result
 
 
@@ -707,6 +718,7 @@ def _handle_general_qa(
     else:
         profile = _extract_profile_from_text(transcript)
 
+    eligibility_result = None
     try:
         from app.engine.rules_engine import evaluate_eligibility, EligibilityRequest
         eligibility_result = evaluate_eligibility(EligibilityRequest(**profile))
@@ -714,8 +726,34 @@ def _handle_general_qa(
     except Exception:
         deterministic_facts = ""
 
-    # Build the LLM prompt with scheme context and deterministic grounding
-    lang_name = {"en": "English", "hi": "Hindi", "mr": "Marathi"}[lang]
+    # Build the LLM prompt with scheme context and deterministic grounding.
+    # Normalize en/en-IN, hi/hi-IN, mr/mr-IN so the reply language always
+    # matches the language the caller actually selected in the UI.
+    base_lang, _bcp47, lang_name = _normalize_language(lang)
+
+    # Localized fallback strings + disclaimer, used whenever the LLM is
+    # unavailable so en/hi/mr callers never hear another language's text.
+    localized = {
+        "en": {
+            "unavailable": "I'm sorry, I couldn't retrieve scheme information at this time. Please try again later.",
+            "eligible": "You can get information about schemes like {names}. Final approval rests with the sanctioning authority.",
+            "no_info": "I don't have specific scheme information for your profile at this time. Please use the Eligibility Wizard to check your eligibility.",
+            "disclaimer": " Final approval rests with the sanctioning authority.",
+        },
+        "hi": {
+            "unavailable": "माफ़ कीजिए, अभी योजना की जानकारी नहीं मिल पाई है। कृपया थोड़ी देर बाद फिर प्रयास करें।",
+            "eligible": "आप {names} जैसी योजनाओं के बारे में जानकारी प्राप्त कर सकते हैं। अंतिम स्वीकृति संबंधित विभाग द्वारा की जाएगी।",
+            "no_info": "इस समय आपकी प्रोफ़ाइल के लिए कोई विशिष्ट योजना जानकारी उपलब्ध नहीं है। कृपया पात्रता जांचने के लिए Eligibility Wizard का उपयोग करें।",
+            "disclaimer": " अंतिम स्वीकृति संबंधित विभाग द्वारा की जाएगी।",
+        },
+        "mr": {
+            "unavailable": "माफ करा, सध्या योजना माहिती मिळू शकली नाही. कृपया थोड्या वेळाने पुन्हा प्रयत्न करा.",
+            "eligible": "तुम्ही {names} सारख्या योजनांची माहिती मिळवू शकता. अंतिम मंजुरी संबंधित विभागाकडून दिली जाईल.",
+            "no_info": "सध्या तुमच्या प्रोफाइलसाठी विशिष्ट योजना माहिती उपलब्ध नाही. कृपया पात्रता तपासण्यासाठी Eligibility Wizard वापरा.",
+            "disclaimer": " अंतिम मंजुरी संबंधित विभागाकडून दिली जाईल.",
+        },
+    }
+    texts = localized[base_lang]
 
     # Create scheme context string
     scheme_context = f"Scheme: {scheme_name}. " if scheme_name else ""
@@ -724,7 +762,8 @@ def _handle_general_qa(
         "You are Kisan Sahayak, an informed welfare schemes assistant. "
         "Answer the user's question about Indian government welfare schemes using both the verified scheme data "
         "and your general knowledge. Always cite official .gov.in sources with verification dates when possible. "
-        "Provide a clear, concise answer in the requested language. "
+        f"Reply STRICTLY in {lang_name} only — the same language the caller selected. "
+        "Output ONLY the final spoken reply for the caller. Never include internal reasoning, analysis, or step-by-step instructions. "
         "Include an indicative-eligibility disclaimer: 'Final approval rests with the sanctioning authority.' "
         "Do NOT make up specific amounts, dates, or eligibility thresholds not found in the provided data."
     )
@@ -732,49 +771,49 @@ def _handle_general_qa(
     scheme_context_str = f"{scheme_context} " if scheme_context else ""
 
     user_prompt = (
-        f"Language: {lang_name}\n"
+        f"Reply language: {lang_name} ({_bcp47}) — strictly in this language only.\n"
         f"{scheme_context_str}User Question: {transcript}\n"
         f"Grounding Facts: {deterministic_facts}\n"
         "Provide a helpful answer about the scheme's eligibility criteria, benefits, or documents required. "
-        "Reply in 2-3 short sentences suitable for voice playback if applicable."
+        f"Reply in 2-3 short spoken sentences in {lang_name} only."
     )
     llm_reply = call_freellmapi_chat(system_prompt=system_prompt, user_prompt=user_prompt, max_tokens=250)
 
     result: dict = {
-        "reply_text": llm_reply if llm_reply else "I'm sorry, I couldn't retrieve scheme information at this time. Please try again later.",
+        "reply_text": llm_reply if llm_reply else texts["unavailable"],
         "detected_intent": "general_qa",
         "suggested_action": "Ask about another scheme or check your eligibility",
         "language": lang,
         "session_id": "",
-        "ai_powered": True,  # FreeLLMAPI-generated
+        "ai_powered": bool(llm_reply),
         "matched_schemes": [scheme_name] if scheme_name else [],
         "next_step": "Ask about another scheme or use the Eligibility Wizard",
     }
 
     # Post-process the reply if we got one
     if llm_reply:
-        result["reply_text"] = " ".join(llm_reply.replace("*", "").splitlines()).strip()
-        # Ensure disclaimer is included
-        if "approval rests" not in llm_reply.lower() and "sanctioning authority" not in llm_reply.lower():
-            result["reply_text"] += " Final approval rests with the sanctioning authority."
+        result["reply_text"] = _clean_spoken_reply(llm_reply)
+        cleaned_lower = result["reply_text"].lower()
+        # Ensure the indicative-eligibility disclaimer is present in any language.
+        disclaimer_markers = (
+            "approval rests", "sanctioning authority", "अंतिम स्वीकृति", "अंतिम मंजुरी",
+        )
+        if not any(marker in cleaned_lower for marker in disclaimer_markers):
+            result["reply_text"] += texts["disclaimer"]
     else:
-        # Fallback to deterministic info
-        if eligibility_result.eligible:
+        # Fallback to deterministic info, fully localized to the selected language.
+        if eligibility_result and eligibility_result.eligible:
             names = ", ".join(s.name for s in eligibility_result.eligible[:3])
-            if lang == "hi":
-                result["reply_text"] = f"{deterministic_facts}आप {names} जैसी योजनाओं के बारे में जानकारी प्राप्त कर सकते हैं। अंतिम स्वीकृति संबंधित विभाग द्वारा की जाएगी।"
-            elif lang == "mr":
-                result["reply_text"] = f"{deterministic_facts}तुम {names} यामुळे योजना माहिती मिळू शकता। अंतिम मंजुरी संबंधित विभागाकडून दिली जाईल."
-            else:
-                result["reply_text"] = f"{deterministic_facts}You can get information about schemes like {names}. Final approval rests with the sanctioning authority."
+            result["reply_text"] = f"{deterministic_facts}{texts['eligible'].format(names=names)}"
         else:
-            result["reply_text"] = "I don't have specific scheme information for your profile at this time. Please use the Eligibility Wizard to check your eligibility."
+            result["reply_text"] = texts["no_info"]
 
     return result
 
 
 def _handle_greeting(lang: LanguageType) -> dict:
     """Handle greeting intent with warm welcome message."""
+    base_lang, _bcp47, _lang_name = _normalize_language(lang)
     result: dict = {
         "reply_text": "",
         "detected_intent": "greeting",
@@ -786,9 +825,9 @@ def _handle_greeting(lang: LanguageType) -> dict:
         "next_step": "",
     }
 
-    if lang == "hi":
+    if base_lang == "hi":
         result["reply_text"] = "नमस्ते! मैं किसान सहायक हूँ, आपके लिए भारतीय welfare योजनाओं की मददगार। क्या आप अपनी पात्रता जांचना चाहते हैं या कोई डीबीटी भुगतान की समस्या बताना चाहते हैं?"
-    elif lang == "mr":
+    elif base_lang == "mr":
         result["reply_text"] = "नमस्कार! मी किसान सहायक आहे, भारतीय कल्याण योजनांसाठी तुम्ही मदत करू शकतो. तुम्ही पात्रता परीक्षण करायचा किंवा केवळ डीबीटी भुगतानाची समस्या बता तसाच का?"
     else:
         result["reply_text"] = "Namaste! I'm Kisan Sahayak, your assistant for Indian welfare schemes. Would you like to check your eligibility or tell me about any DBT payment issue?"
@@ -811,7 +850,7 @@ def process_voice_turn(payload: VoiceTurnRequest) -> VoiceTurnResponse:
     session_id = payload.session_id
 
     # Normalize language using local mapping
-    lang_code, _ = _normalize_language(payload.language)
+    _, lang_code, _ = _normalize_language(payload.language)
 
     # Detect intent
     intent = _detect_intent(payload.transcript)
@@ -989,7 +1028,7 @@ async def twilio_speech_respond(request: Request) -> Response:
     speech_result = form_data.get("SpeechResult", "").strip()
     call_sid = form_data.get("CallSid", "twilio-default").strip() or "twilio-default"
     language = form_data.get("Language", "hi-IN").strip() or "hi-IN"
-    _, bcp47 = _normalize_language(language)
+    _, bcp47, _ = _normalize_language(language)
 
     if not speech_result:
         retry_msg = "माफ़ कीजिए, आपकी बात स्पष्ट सुनाई नहीं दी। कृपया अपना प्रश्न दोबारा बोलें।"
@@ -1022,7 +1061,7 @@ async def voice_call_mode(request: Request) -> Response:
     form_data = await _parse_twilio_form(request)
     call_sid = form_data.get("call_sid", "demo-call").strip() or "demo-call"
     language = form_data.get("language", "hi-IN").strip() or "hi-IN"
-    _, bcp47 = _normalize_language(language)
+    _, bcp47, _ = _normalize_language(language)
 
     # Warm greeting in the selected language
     greetings = {
@@ -1057,7 +1096,7 @@ async def voice_call_response(request: Request) -> Response:
     speech_result = form_data.get("SpeechResult", "").strip()
     call_sid = form_data.get("CallSid", "demo-call").strip() or "demo-call"
     language = form_data.get("Language", "hi-IN").strip() or "hi-IN"
-    _, bcp47 = _normalize_language(language)
+    _, bcp47, _ = _normalize_language(language)
 
     if not speech_result:
         retry_msg = "माफ़ कीजिए, आपकी बात स्पष्ट सुनाई नहीं दी। कृपया अपना प्रश्न दोबारा बोलें।"
