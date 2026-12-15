@@ -1,0 +1,25 @@
+import "dotenv/config";
+import mongoose from "mongoose";
+import { connectDatabase } from "../config/db.js";
+import Scheme from "../models/Scheme.js";
+
+const commonDocuments = [
+  { documentType: "government_id", label: "Government ID proof", description: "PDF copy of a valid government-issued identity proof.", required: true },
+  { documentType: "address_proof", label: "Address proof", description: "PDF copy showing the current residential address.", required: true },
+];
+
+const schemes = [
+  { name: "Demo Student Education Assistance", slug: "demo-student-education-assistance", category: "Students", shortDescription: "Illustrative support for enrolled students from lower-income households.", description: "A fictional demonstration scheme showing how education assistance can be checked for enrolled students.", benefits: ["Illustrative one-time education grant", "Digital application tracking"], eligibilityRules: { maxAge: 25, allowedOccupations: ["Student"], allowedEducationLevels: ["Undergraduate", "Postgraduate"], maxAnnualIncome: 300000 }, requiredDocuments: [...commonDocuments, { documentType: "student_id", label: "Student or admission proof", description: "PDF copy of current enrollment or student ID.", required: true }, { documentType: "income_certificate", label: "Income certificate", description: "PDF copy of a recent family income certificate.", required: true }] },
+  { name: "Demo Farmer Livelihood Support", slug: "demo-farmer-livelihood-support", category: "Farmers", shortDescription: "Illustrative small-farmer livelihood assistance.", description: "A fictional demonstration scheme for small farmers in Maharashtra.", benefits: ["Illustrative seasonal livelihood grant", "Application status tracking"], eligibilityRules: { minAge: 18, maxAge: 70, allowedOccupations: ["Farmer"], requiredState: "Maharashtra", maxAnnualIncome: 250000, requiresFarmer: true, requiresLandOwnership: true }, requiredDocuments: [...commonDocuments, { documentType: "land_record", label: "Land ownership record", description: "PDF copy of a land ownership or cultivation record.", required: true }] },
+  { name: "Demo Senior Citizen Support", slug: "demo-senior-citizen-support", category: "Senior Citizens", shortDescription: "Illustrative support for low-income senior residents.", description: "A fictional demonstration scheme for older residents with limited family income.", benefits: ["Illustrative monthly assistance", "Application status tracking"], eligibilityRules: { minAge: 60, allowedOccupations: ["Senior"], maxAnnualIncome: 180000, requiredState: "Maharashtra" }, requiredDocuments: [...commonDocuments, { documentType: "birth_proof", label: "Birth or age proof", description: "PDF copy establishing date of birth.", required: true }] },
+  { name: "Demo Women Skill Enablement", slug: "demo-women-skill-enablement", category: "Women", shortDescription: "Illustrative skill-development support for women.", description: "A fictional scheme for women seeking short-term employable skills.", benefits: ["Illustrative training support", "Career guidance"], eligibilityRules: { minAge: 18, maxAge: 45, maxAnnualIncome: 350000 }, requiredDocuments: [...commonDocuments, { documentType: "skill_form", label: "Skill programme interest form", description: "PDF copy of a completed programme interest form.", required: true }] },
+  { name: "Demo Household Nutrition Aid", slug: "demo-household-nutrition-aid", category: "General", shortDescription: "Illustrative nutrition assistance for low-income households.", description: "A fictional demonstration scheme for households meeting an income and family-size limit.", benefits: ["Illustrative nutrition support", "Application status tracking"], eligibilityRules: { minFamilyMembers: 2, maxFamilyMembers: 8, maxAnnualIncome: 200000 }, requiredDocuments: [...commonDocuments, { documentType: "income_certificate", label: "Income certificate", description: "PDF copy of the household income certificate.", required: true }] },
+  { name: "Demo Digital Employment Training", slug: "demo-digital-employment-training", category: "Employment", shortDescription: "Illustrative digital skills training for job seekers.", description: "A fictional employment scheme for workers seeking digital skills.", benefits: ["Illustrative course sponsorship", "Placement guidance"], eligibilityRules: { minAge: 18, maxAge: 35, allowedOccupations: ["Worker", "Unemployed"], allowedEducationLevels: ["Secondary", "Higher Secondary", "Undergraduate"], maxAnnualIncome: 400000 }, requiredDocuments: [...commonDocuments, { documentType: "education_proof", label: "Education proof", description: "PDF copy of the highest education certificate.", required: true }] },
+];
+
+await connectDatabase();
+for (const scheme of schemes) {
+  await Scheme.findOneAndUpdate({ slug: scheme.slug }, { ...scheme, isActive: true, isDemo: true }, { upsert: true, runValidators: true });
+}
+console.log(`Seeded ${schemes.length} illustrative schemes.`);
+await mongoose.disconnect();
