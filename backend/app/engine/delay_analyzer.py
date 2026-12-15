@@ -3,19 +3,28 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
+from dotenv import load_dotenv
 from openai import OpenAI
 from pydantic import BaseModel, Field as PydanticField, field_validator
 from sqlmodel import Field, Session, SQLModel, create_engine, select
 
 from app.security import encrypt_payload
 
+logger = logging.getLogger(__name__)
+
+# backend/.env — loaded here so FreeLLMAPI settings exist even when this
+# module is imported without going through app.main first.
+_ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
+load_dotenv(dotenv_path=_ENV_PATH)
+
 StageType = Literal["submitted", "institute", "ddo", "pfms_npci", "failed"]
-LanguageType = Literal["en", "hi", "mr"]
+LanguageType = Literal["en", "en-IN", "hi", "hi-IN", "mr", "mr-IN"]
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parents[2] / "data" / "yojanatrace.db"
 
@@ -352,7 +361,8 @@ def _deterministic_fallback_diagnosis(
     bottleneck: str,
 ) -> DiagnoseResponse:
     """Produce a grounded, localized diagnosis and grievance letter without LLM dependency."""
-    lang = request.language
+    # Normalize BCP-47 region suffix: "hi-IN" -> "hi", "mr-IN" -> "mr"
+    lang = request.language.split("-")[0]
     app_id = request.application_id
     scheme = request.scheme_name
     days = request.days_stuck
@@ -570,12 +580,25 @@ def _deterministic_fallback_diagnosis(
     )
 
 
+def _freellmapi_settings() -> tuple[str, str, str, float]:
+    """Read FreeLLMAPI connection settings from the environment."""
+    base_url = os.getenv("FREELLMAPI_BASE_URL", "http://127.0.0.1:31415/v1").strip() or "http://127.0.0.1:31415/v1"
+    api_key = os.getenv("FREELLMAPI_API_KEY", "not-needed").strip() or "not-needed"
+    model = os.getenv("FREELLMAPI_MODEL", "auto").strip() or "auto"
+    try:
+        timeout = float(os.getenv("FREELLMAPI_TIMEOUT", "20"))
+    except ValueError:
+        timeout = 20.0
+    return base_url, api_key, model, timeout
+
+
 def get_openai_client() -> OpenAI:
-    """Create a short-timeout OpenAI client targeting the local FreeLLMAPI gateway."""
+    """Create an OpenAI client targeting the local FreeLLMAPI gateway."""
+    base_url, api_key, _model, timeout = _freellmapi_settings()
     return OpenAI(
-        base_url=os.getenv("FREELLMAPI_BASE_URL", "http://127.0.0.1:31415/v1"),
-        api_key=os.getenv("FREELLMAPI_API_KEY", "not-needed"),
-        timeout=float(os.getenv("FREELLMAPI_TIMEOUT", "6.0")),
+        base_url=base_url,
+        api_key=api_key,
+        timeout=timeout,
         max_retries=0,
     )
 
@@ -585,11 +608,16 @@ def call_freellmapi_chat(
     user_prompt: str,
     max_tokens: int = 700,
 ) -> str | None:
-    """Call local FreeLLMAPI gateway safely; return None if offline or errored."""
+    """Call local FreeLLMAPI gateway safely; return None if offline or errored.
+
+    Connection, timeout, and HTTP failures are logged. A non-empty string means
+    the gateway produced the reply (callers should set VoiceTurnResponse.ai_powered).
+    """
+    base_url, _api_key, model, timeout = _freellmapi_settings()
     try:
         client = get_openai_client()
         response = client.chat.completions.create(
-            model=os.getenv("FREELLMAPI_MODEL", "auto"),
+            model=model,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -598,8 +626,24 @@ def call_freellmapi_chat(
             max_tokens=max_tokens,
         )
         content = response.choices[0].message.content
-        return content.strip() if content else None
-    except Exception:
+        if not content or not content.strip():
+            logger.warning(
+                "FreeLLMAPI returned an empty reply (base_url=%s model=%s timeout=%ss)",
+                base_url,
+                model,
+                timeout,
+            )
+            return None
+        return content.strip()
+    except Exception as exc:
+        logger.warning(
+            "FreeLLMAPI chat failed (base_url=%s model=%s timeout=%ss): %s: %s",
+            base_url,
+            model,
+            timeout,
+            type(exc).__name__,
+            exc,
+        )
         return None
 
 
@@ -628,13 +672,21 @@ def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
         return None
 
 
-def diagnose_delay(request: DiagnoseRequest) -> DiagnoseResponse:
+def _prompt_language_name(language: str) -> str:
+    """Map en/hi/mr and BCP-47 tags such as hi-IN to an English language name."""
+    base = (language or "en").split("-")[0].lower()
+    return {"en": "English", "hi": "Hindi", "mr": "Marathi"}.get(base, "English")
+
+
+def diagnose_delay(request: DiagnoseRequest, *, allow_llm: bool = True) -> DiagnoseResponse:
     """Decode cryptic portal delay status against SLA and enrich via FreeLLMAPI with fallback."""
     sla_status = compute_sla_status(request.current_stage, request.days_stuck)
     bottleneck = _classify_bottleneck(request.current_stage, request.status_message)
     fallback = _deterministic_fallback_diagnosis(request, sla_status, bottleneck)
+    if not allow_llm:
+        return fallback
 
-    lang_label = {"en": "English", "hi": "Hindi", "mr": "Marathi"}[request.language]
+    lang_label = _prompt_language_name(request.language)
     system_prompt = (
         "You are YojanaTrace Root-Probe, an expert Indian government DBT/PFMS/NPCI/MahaDBT grievance analyst. "
         "Respond strictly with valid JSON containing keys: "

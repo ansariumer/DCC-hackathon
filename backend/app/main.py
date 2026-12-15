@@ -1,6 +1,16 @@
 
 """FastAPI entrypoint for YojanaTrace backend."""
 
+from __future__ import annotations
+
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+# Load backend/.env before route imports read FREELLMAPI_* settings.
+_ENV_PATH = Path(__file__).resolve().parents[1] / ".env"
+load_dotenv(dotenv_path=_ENV_PATH)
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
